@@ -27,10 +27,39 @@ import jraph
 import numpy as np
 
 
-def is_sorted(indices: np.ndarray) -> bool:
-  """Returns True if the indices are sorted."""
-  indices = indices[indices >= 0]
-  return all([a == b for a, b in zip(indices, sorted(indices))])
+def is_sorted(indices: np.ndarray, num_shards: int | None = None) -> bool:
+  """Returns True if indices are globally sorted without padding and locally sorted with padding.
+
+  Args:
+    indices: 1D array of integer indices, where -1 denotes padding.
+    num_shards: Number of spatial shards (chunks) to check local sorting over.
+      If None, uses the active spatial shard count from the global mesh (1 if no
+      global mesh is defined).
+
+  Returns:
+    True if all indices are >= -1, non-padding indices (>= 0) are globally
+    non-decreasing, and each shard chunk is locally non-decreasing including
+    padding values.
+  """
+  indices = np.asarray(indices)
+  if num_shards is None:
+    num_shards = sharding.get_num_shards(sharding.SPATIAL_AXES)
+  if num_shards < 1:
+    raise ValueError(f'num_shards must be >= 1, got {num_shards}.')
+  if len(indices) % num_shards != 0:
+    raise ValueError(
+        f'len(indices) ({len(indices)}) must be divisible by num_shards'
+        f' ({num_shards}).'
+    )
+  if np.any(indices < -1):
+    return False
+  non_padding = indices[indices >= 0]
+  if not np.all(non_padding[:-1] <= non_padding[1:]):
+    return False
+  sharded_indices = indices.reshape(num_shards, -1)
+  if not np.all(sharded_indices[:, :-1] <= sharded_indices[:, 1:]):
+    return False
+  return True
 
 
 def global_to_shard_local_indexing(
@@ -103,16 +132,13 @@ def maybe_to_shard_local_indexing(
     indices: np.ndarray,
     spatial_shards: int,
     global_index_range: int,
-    remove_collectives_if_local: bool = True,
 ) -> tuple[jnp.ndarray, int, bool]:
   """Reindex indices to be local to their spatial shard if all are local.
 
-  If remove_collectives_if_local is True, we will try and reindex the indices
-  from "global" indexing to "shard local" indexing. This means that the indices
-  will be defined relative to the start of the shard rather than the start of
-  the global indices. If in, the shard local indexing, all indices are in range
+  Tries to reindex the indices from "global" indexing to "shard local" indexing
+  (relative to the start of each shard). If all reindexed indices are in range
   [0, local_index_range), then they are all 'local' and we can remove the
-  collectives in the shard map. If not we return the original globally indexed
+  collectives in the shard map. Otherwise returns the original globally indexed
   indices.
 
   Args:
@@ -121,25 +147,22 @@ def maybe_to_shard_local_indexing(
     global_index_range: Range of index values for the input indices. For a
       scatter this relates to the size of the output, for a gather the size of
       the input.
-    remove_collectives_if_local: If True, and all indices only reference values
-      on the same shard then we define the indices as local and can remove the
-      collectives in the shard map.
 
   Returns:
     A tuple containing the preprocessed indices, the new index range, and a
     boolean indicating whether the indices are local (which indicates if indices
     and index_range have been modified).
   """
-  index_range = global_index_range
-  is_local = False
-  if remove_collectives_if_local:
-    shard_local_indices = global_to_shard_local_indexing(
-        indices, spatial_shards, global_index_range)
-    local_index_range = global_index_range // spatial_shards
-    is_local = indices_all_in_range(shard_local_indices, local_index_range)
-    if is_local:
-      indices = shard_local_indices
-      index_range = local_index_range
+  shard_local_indices = global_to_shard_local_indexing(
+      indices, spatial_shards, global_index_range
+  )
+  local_index_range = global_index_range // spatial_shards
+  is_local = indices_all_in_range(shard_local_indices, local_index_range)
+  if is_local:
+    indices = shard_local_indices
+    index_range = local_index_range
+  else:
+    index_range = global_index_range
   indices = jnp.array(indices)  # pyrefly: ignore[bad-assignment]
   return indices, index_range, is_local  # pyrefly: ignore[bad-return]
 
@@ -189,8 +212,6 @@ def create_static_segment_sum(
     num_output_rows: int,
     indices_are_sorted: bool = False,
     check_is_sorted: bool = False,
-    explicit_sharding: bool = True,
-    remove_collectives_if_local: bool = True,
     _use_custom_vjp: bool = True,  # pylint: disable=invalid-name
 ) -> Callable[..., jnp.ndarray]:
   """Constructor for a segment_sum op with static indices.
@@ -205,10 +226,6 @@ def create_static_segment_sum(
     num_output_rows: number of output rows
     indices_are_sorted: Set indices_are_sorted in the segment_sum op
     check_is_sorted: If True check that the indieces are sorted
-    explicit_sharding: If True, explicitly shard with a shard_map rather than
-      allowing PJIT to determine the sharding.
-    remove_collectives_if_local: Check if indices imply only local connectivity,
-      if True reindex indices and remove collectives.
     _use_custom_vjp: If True, define a custom VJP for the segment sum using a
       static gather for the backward pass.
 
@@ -252,7 +269,7 @@ def create_static_segment_sum(
         indices_are_sorted=indices_are_sorted,
     )
 
-    if sharding.is_global_mesh_defined() and explicit_sharding:
+    if sharding.is_global_mesh_defined():
       data_pspec = jax.sharding.PartitionSpec(
           sharding.SPATIAL_AXES, sharding.BATCH_LIKE_AXES
       )
@@ -263,7 +280,7 @@ def create_static_segment_sum(
           indices=static_indices,  # pyrefly: ignore[bad-argument-type]
           spatial_shards=spatial_shards,
           global_index_range=num_output_rows,
-          remove_collectives_if_local=remove_collectives_if_local)
+      )
       @functools.partial(jax.shard_map,
                          mesh=global_mesh,
                          in_specs=(data_pspec, indices_pspec),
@@ -296,8 +313,6 @@ def create_static_segment_sum(
       indices,
       num_input_rows=num_output_rows,
       indices_are_sorted=indices_are_sorted,
-      explicit_sharding=explicit_sharding,
-      remove_collectives_if_local=remove_collectives_if_local,
       _use_custom_vjp=False,
   )
 
@@ -323,16 +338,12 @@ def create_static_sorted_segment_sum(
     indices: chex.Array,
     num_output_rows: int,
     check_is_sorted: bool = True,
-    explicit_sharding: bool = True,
-    remove_collectives_if_local: bool = True
 ) -> Callable[..., jnp.ndarray]:
   return create_static_segment_sum(
       indices=indices,
       num_output_rows=num_output_rows,
       indices_are_sorted=True,
       check_is_sorted=check_is_sorted,
-      explicit_sharding=explicit_sharding,
-      remove_collectives_if_local=remove_collectives_if_local,
   )
 
 
@@ -341,8 +352,6 @@ def create_static_gather(
     num_input_rows: Any = None,  # pylint: disable=unused-argument
     indices_are_sorted: bool = False,
     check_is_sorted: bool = True,
-    explicit_sharding: bool = True,
-    remove_collectives_if_local: bool = True,
     _use_custom_vjp: bool = True,  # pylint: disable=invalid-name
 ) -> Callable[..., jnp.ndarray]:
   """Constructor for a gather op with static indices.
@@ -360,10 +369,6 @@ def create_static_gather(
       performance benefit in the forwards pass but allows a more efficient
       sorted segment sum to be used in the backwards pass.
     check_is_sorted: If True check that the indices are actually sorted.
-    explicit_sharding: If True, explicitly shard with a shard_map rather than
-      allowing PJIT to determine the sharding.
-    remove_collectives_if_local: Check if indices imply only local connectivity,
-      if True reindex indices and remove collectives.
     _use_custom_vjp: If True, define a custom VJP for the gather using a static
       segment sum for the backward pass.
 
@@ -394,7 +399,7 @@ def create_static_gather(
     inner_gather_fun = functools.partial(gather_with_fill,
                                          indices_are_sorted=indices_are_sorted)
 
-    if sharding.is_global_mesh_defined() and explicit_sharding:
+    if sharding.is_global_mesh_defined():
       data_pspec = jax.sharding.PartitionSpec(
           sharding.SPATIAL_AXES, sharding.BATCH_LIKE_AXES
       )
@@ -405,7 +410,7 @@ def create_static_gather(
           indices=static_indices,  # pyrefly: ignore[bad-argument-type]
           spatial_shards=spatial_shards,
           global_index_range=num_input_rows,
-          remove_collectives_if_local=remove_collectives_if_local)
+      )
       @functools.partial(jax.shard_map,
                          mesh=global_mesh,
                          in_specs=(data_pspec, indices_pspec),
@@ -439,8 +444,6 @@ def create_static_gather(
       indices=indices,
       num_output_rows=num_input_rows,
       indices_are_sorted=indices_are_sorted,
-      explicit_sharding=explicit_sharding,
-      remove_collectives_if_local=remove_collectives_if_local,
       _use_custom_vjp=False,
   )
 
@@ -462,14 +465,10 @@ def create_static_sorted_gather(
     indices: chex.Array,
     num_input_rows: Any = None,
     check_is_sorted: bool = True,
-    explicit_sharding: bool = True,
-    remove_collectives_if_local: bool = True,
 ) -> Callable[..., jnp.ndarray]:
   return create_static_gather(
       indices=indices,
       num_input_rows=num_input_rows,
       indices_are_sorted=True,
       check_is_sorted=check_is_sorted,
-      explicit_sharding=explicit_sharding,
-      remove_collectives_if_local=remove_collectives_if_local,
   )

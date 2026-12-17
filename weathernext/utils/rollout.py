@@ -94,7 +94,21 @@ def replicate_dataset(
     devices: Sequence[jax.Device] | None = None,
     num_replicas: int | None = None
     ) -> xarray.Dataset:
-  """Used to prepare for xarray_jax.pmap."""
+  """Used to prepare for xarray_jax.pmap.
+
+  When `replicate_to_device=False`, returned variables may be read-only
+  zero-copy broadcast views sharing memory with `data`.
+
+  Args:
+    data: Dataset to replicate, or None.
+    replica_dim: Name of the leading replica dimension.
+    replicate_to_device: Whether to shard replicas across `devices`.
+    devices: Target JAX devices when `replicate_to_device=True`.
+    num_replicas: Number of replicas (inferred from `devices` if omitted).
+
+  Returns:
+    Replicated dataset (or None if `data` is None).
+  """
 
   if devices is not None and num_replicas is not None:
     if len(devices) != num_replicas:
@@ -126,12 +140,27 @@ def replicate_dataset(
             )
       return variable
     else:
-      data = num_replicas * [variable.data]
+      assert num_replicas is not None
       if replicate_to_device:
         assert devices is not None
-        data = device_put_sharded(data, devices, replica_dim)
+        data = device_put_sharded(
+            num_replicas * [variable.data], devices, replica_dim
+        )
       else:
-        data = np.stack(data, axis=0)
+        raw = xarray_jax.unwrap_data(variable)
+        if isinstance(raw, np.ndarray):
+          expanded = np.expand_dims(raw, axis=0)
+          data = (
+              expanded
+              if num_replicas == 1
+              else np.broadcast_to(expanded, (num_replicas,) + raw.shape)
+          )
+        elif isinstance(raw, jax.Array):
+          data = jnp.broadcast_to(
+              jnp.expand_dims(raw, axis=0), (num_replicas,) + raw.shape
+          )
+        else:
+          data = np.stack(num_replicas * [variable.data], axis=0)
       return xarray_jax.Variable(
           data=data, dims=(replica_dim,) + variable.dims, attrs=variable.attrs
           )
@@ -415,7 +444,7 @@ def chunked_prediction_generator(
 
   if forcings is None:
     forcings = xarray.Dataset({}, coords={
-        n: c for n, c in targets_template.coords if "time" in c.dims})  # pytype: disable=attribute-error
+        n: c for n, c in targets_template.coords if "time" in c.dims})  # pyrefly: ignore[not-iterable]
 
   # Create copies to avoid mutating inputs.
   inputs = inputs.copy()
@@ -467,9 +496,9 @@ def chunked_prediction_generator(
   if pmap_devices is not None:
     # Note that while we are defining a new pmapped function every time we go
     # throuh this code, `pmap` will not actually retrace/recompile unless inputs
-    # change, since `pmap` will tie the compilation to `_get_next_inputs`.
+    # change, since `pmap` will tie the compilation to `get_next_inputs`.
     get_next_inputs_fn = xarray_jax.pmap(
-        _get_next_inputs, replica_axis, devices=pmap_devices)  # pyrefly: ignore[bad-argument-type]
+        get_next_inputs, replica_axis, devices=pmap_devices)  # pyrefly: ignore[bad-argument-type]
   elif replica_axis is not None:
     # Note `replica_axis` is a static kwarg, so this will retrace/recompile if
     # `replica_axis` changes.
@@ -516,7 +545,12 @@ def chunked_prediction_generator(
       current_targets_template = replicate_fn(current_targets_template)
     if device_put_fn is not None:
       current_forcings = device_put_fn(current_forcings)
-      current_targets_template = device_put_fn(current_targets_template)
+      # `targets_template` is only used for its shape/metadata during tracing
+      # and is pruned as an unused input by `jax.jit` and `jax.export.call`.
+      # Avoid putting it on device HBM except under `pmap`, which requires
+      # device-sharded inputs.
+      if pmap_devices is not None:
+        current_targets_template = device_put_fn(current_targets_template)
 
     # Make predictions for the chunk.
     rng, this_rng = split_rng_fn(rng)
@@ -541,7 +575,7 @@ def chunked_prediction_generator(
     # Build the inputs for the next step, while we are stil in relative
     # coordinates to the first step.
     if chunk_index == num_chunks - 1:
-      # No need to call `_get_next_inputs` on the last iteration.
+      # No need to call `get_next_inputs` on the last iteration.
       current_inputs = None
     else:
       # Note how we are doing this with the current_inputs and
@@ -578,7 +612,7 @@ _split_rng_fn_jitted = jax.jit(_split_rng_fn)
 _split_rng_fn_vmapped_jitted = jax.jit(jax.vmap(_split_rng_fn))
 
 
-def _get_next_inputs(
+def get_next_inputs(
     prev_inputs: xarray.Dataset, next_frame: xarray.Dataset,
     ) -> xarray.Dataset:
   """Computes next inputs, from previous inputs and predictions."""
@@ -604,11 +638,11 @@ def _get_next_inputs(
       .tail(time=num_inputs))
 
 
-_get_next_inputs_jitted = jax.jit(_get_next_inputs)
+_get_next_inputs_jitted = jax.jit(get_next_inputs)
 
 
 def _get_next_inputs_fn_vmapped(*args, replica_axis: str, **kwargs):
-  return xarray_jax.vmap(_get_next_inputs, replica_axis)(*args, **kwargs)
+  return xarray_jax.vmap(get_next_inputs, replica_axis)(*args, **kwargs)
 
 
 _get_next_inputs_fn_vmapped_jitted = jax.jit(

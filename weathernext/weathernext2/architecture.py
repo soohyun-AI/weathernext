@@ -20,6 +20,7 @@ from typing import Any
 
 from weathernext.utils import data_modalities
 from weathernext.utils import dense
+from weathernext.utils import icosahedral_mesh
 from weathernext.utils import model_utils as feature_utils
 from weathernext.utils import sharding
 from weathernext.utils import sharding_utils
@@ -39,6 +40,7 @@ Kwargs = Mapping[str, Any]
 CombinedArrays = data_modalities.CombinedArrays
 SingleOrCombinedArraysVar = update_blocks.SingleOrCombinedArraysVar
 TriangularMeshData = data_modalities.TriangularMeshData
+TriangularIcosahedralMeshData = icosahedral_mesh.TriangularIcosahedralMeshData
 LatLonPointsData = data_modalities.LatLonPointsData
 LatLonGridData = data_modalities.LatLonGridData
 GlobalData = data_modalities.GlobalData
@@ -207,7 +209,7 @@ class ForwardPass(hk.Module):
 
     # Setup mesh, encoding in it any mesh spatial features, as well
     # as any global features.
-    input_mesh_data = TriangularMeshData.with_icosahedral_mesh(
+    input_mesh_data = TriangularIcosahedralMeshData.with_splits_list(
         data=None, splits_list=[2] * self._mesh_num_splits)
     input_mesh_data = input_mesh_data.pad_data_to_multiple_of(
         padding_axis=0,
@@ -222,7 +224,7 @@ class ForwardPass(hk.Module):
         dense_kwargs=self._latent_dense_kwargs,
         spatial_features_kwargs=self._spatial_features_kwargs,
         dims_to_split=self._dims_to_split,
-        dtype=dtype,  # pytype: disable=attribute-error
+        dtype=dtype,
         extra_features=global_main_data,
         global_norm_conditioning=global_data.data.norm_conditioning,  # pyrefly: ignore[bad-argument-type]
     )
@@ -239,6 +241,7 @@ class ForwardPass(hk.Module):
             lon=inputs["lon"],
             grid_main_data=grid_main_data,
             global_data=global_data,
+            dtype=dtype,
         ))
 
     # Grid to Mesh layer per modality.
@@ -273,7 +276,7 @@ class ForwardPass(hk.Module):
     # LatLonPointsData(main=updated, norm_conditioning=encoded or None)
     # -> xarray.Dataset, LatLonGridData(main=updated, norm_conditioning=same).
     predictions = self._decode_lat_lon_grid_data_from_mesh(
-        targets_template=xr.Dataset(targets_template),
+        targets_template=targets_template.copy(),
         latent_mesh_data=latent_mesh_data,
         encoded_grid_points_residual=lat_lon_points_latent,
         grid_data_template=latent_grid_data,
@@ -281,7 +284,7 @@ class ForwardPass(hk.Module):
         is_training=is_training,
     )
 
-    predictions = xr.Dataset(predictions)
+    predictions = predictions.copy()
     for var, activation_fn in self._per_var_activation_fns.items():
       predictions[var] = xarray_jax.apply_ufunc(activation_fn, predictions[var])
 
@@ -294,6 +297,7 @@ class ForwardPass(hk.Module):
       lon: xr.DataArray,
       grid_main_data: Mapping[str, xr.DataArray],
       global_data: GlobalData[CombinedArrays],
+      dtype: np.dtype,
   ) -> tuple[
       LatLonPointsData[CombinedArrays],
       LatLonGridData[CombinedArrays],
@@ -314,6 +318,7 @@ class ForwardPass(hk.Module):
         global_norm_conditioning=global_data.data.norm_conditioning,  # pyrefly: ignore[bad-argument-type]
         lat_name="lat",
         lon_name="lon",
+        dtype=dtype,
     )
 
     # We change the format of the grid data to flatten the nodes. We could
@@ -420,6 +425,7 @@ def encode_xarrays_to_lat_lon_grid_modality(
     dense_kwargs: dense.DenseLayerKwargs,
     spatial_features_kwargs: Mapping[str, Any],
     dims_to_split: Sequence[str],
+    dtype: np.dtype,
     global_norm_conditioning: np.ndarray | None = None,
 ) -> LatLonGridData[CombinedArrays]:
   """Encodes a mapping of data arrays to a lat/lon grid modality.
@@ -435,6 +441,7 @@ def encode_xarrays_to_lat_lon_grid_modality(
     dense_kwargs: kwargs to `DataArrayDictDenseEncoder`.
     spatial_features_kwargs: kwargs to `get_spatial_features`.
     dims_to_split: See `DataArrayDictDenseEncoder`.
+    dtype: The dtype to use.
     global_norm_conditioning: The global norm conditioning to use, with shape
       [batch, features].
 
@@ -443,7 +450,6 @@ def encode_xarrays_to_lat_lon_grid_modality(
 
   """
 
-  dtype = list(data_array_mapping.values())[0].dtype
   grid_spatial_features = xr.Dataset(feature_utils.get_spatial_features(
       lat, lon, **spatial_features_kwargs
   )).astype(dtype)
@@ -624,4 +630,3 @@ def encode_global_norm_conditioning_data(
       main=None, norm_conditioning=encoded_data))
   sharding_utils.inspect_data_sharding(global_data, name=name_format)
   return global_data
-
